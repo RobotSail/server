@@ -11,6 +11,7 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from random import randint
+import random
 from typing import Annotated, Any, cast
 from zoneinfo import available_timezones
 
@@ -61,6 +62,10 @@ from tronbyt_server.models import (
     Weekday,
     parse_custom_brightness_scale,
     ColorFilter,
+    Group,
+    GroupConditionType,
+    GroupStrategy,
+    RotationState,
 )
 from tronbyt_server.pixlet import call_handler, get_schema
 from tronbyt_server.templates import templates
@@ -75,6 +80,234 @@ from tronbyt_server.utils import (
 
 router = APIRouter(tags=["manager"])
 logger = logging.getLogger(__name__)
+
+
+def _ensure_default_group(device: Device) -> str:
+    """Ensure a device has at least the default group and return its id."""
+    if not device.groups:
+        device.groups = {}
+    default_group_id = getattr(Device, "DEFAULT_GROUP_ID", "default")
+    if default_group_id not in device.groups:
+        device.groups[default_group_id] = Group(
+            id=default_group_id,
+            name="Default",
+            order=0,
+            condition_type=GroupConditionType.ALWAYS,
+            strategy=GroupStrategy.SEQUENTIAL,
+            sample_size=1,
+        )
+    return default_group_id
+
+
+def _ordered_groups(device: Device) -> list[Group]:
+    """Return groups ordered by their order field."""
+    _ensure_default_group(device)
+    groups = list(device.groups.values())
+    groups.sort(key=lambda g: g.order)
+    return groups
+
+
+def _active_groups(device: Device, loop_counter: int) -> list[Group]:
+    """Return active groups for the given loop counter."""
+    result: list[Group] = []
+    for group in _ordered_groups(device):
+        if group.condition_type == GroupConditionType.ALWAYS:
+            result.append(group)
+        elif group.condition_type == GroupConditionType.EVERY_K:
+            k = group.condition_value or 1
+            if k > 0 and loop_counter % k == 0:
+                result.append(group)
+    return result
+
+
+def _apps_for_group(device: Device, group: Group) -> list[App]:
+    """Return apps belonging to a group ordered by group_order then iname."""
+    apps = [
+        app
+        for app in device.apps.values()
+        if getattr(app, "group_id", None) == group.id
+        or (not getattr(app, "group_id", None) and group.id == Device.DEFAULT_GROUP_ID)
+    ]
+    apps.sort(key=lambda a: (getattr(a, "group_order", a.order), a.iname))
+    return apps
+
+
+def _shuffle_group_once(device: Device, group: Group) -> bool:
+    """Shuffle group order once for random strategy. Returns True if changed."""
+    if group.strategy != GroupStrategy.RANDOM:
+        return False
+    state = device.rotation_state or RotationState()
+    if state.group_randomized.get(group.id, False):
+        return False
+    group_apps = _apps_for_group(device, group)
+    if len(group_apps) < 2:
+        state.group_randomized[group.id] = True
+        return False
+    random.shuffle(group_apps)
+    for idx, app in enumerate(group_apps):
+        app.group_order = idx 
+
+    # possibly unneeded
+    # original = [a.iname for a in group_apps]
+    # shuffled = original[:]
+    # attempts = 0
+    # while shuffled == original and attempts < 5:
+    #     shuffled = original[:]
+    #     random.shuffle(shuffled)
+    #     attempts += 1
+    # # Apply shuffled order
+    # for idx, iname in enumerate(shuffled):
+    #     app = device.apps.get(iname)
+    #     if app:
+    #         app.group_order = idx
+    state.group_randomized[group.id] = True
+    device.rotation_state = state
+    return True
+
+
+def _commit_rotation_success(device: Device, selection_ctx: dict[str, Any]) -> None:
+    """Advance rotation state after a successful render."""
+    state = device.rotation_state or RotationState()
+    device.rotation_state = state
+    group_id = selection_ctx.get("group_id")
+    group = device.groups.get(group_id) if device.groups else None
+    if not group:
+        return
+
+    strategy = selection_ctx.get("strategy")
+    if strategy == GroupStrategy.SEQUENTIAL.value or strategy == GroupStrategy.RANDOM.value:
+        next_cursor = selection_ctx.get("next_cursor", 0)
+        state.group_cursors[group_id] = int(next_cursor)
+
+    # Advance per-group run counter and possibly the group index
+    state.group_run_remaining = max(0, state.group_run_remaining - 1)
+    if state.group_run_remaining <= 0:
+        active_groups = _active_groups(device, state.loop_counter)
+        state.group_index += 1
+        if state.group_index >= len(active_groups):
+            state.group_index = 0
+            state.loop_counter += 1
+
+
+def _recompute_global_order(device: Device) -> None:
+    """Keep legacy app.order aligned with grouped order for UI compatibility."""
+    idx = 0
+    for group in _ordered_groups(device):
+        for app in _apps_for_group(device, group):
+            app.order = idx
+            idx += 1
+
+
+def _apply_groups_payload(device: Device, payload: str | None) -> None:
+    """Apply groups JSON payload from the settings form."""
+    if not payload:
+        return
+    try:
+        groups_data = json.loads(payload)
+    except json.JSONDecodeError:
+        logger.warning("Invalid groups payload, ignoring update")
+        return
+
+    default_group_id = _ensure_default_group(device)
+    new_groups: dict[str, Group] = {}
+
+    for group_entry in groups_data:
+        if not isinstance(group_entry, dict):
+            continue
+        gid = group_entry.get("id") or str(uuid.uuid4())[:8]
+        name = group_entry.get("name") or gid
+        order_val = int(group_entry.get("order", 0))
+        cond_type_raw = group_entry.get("condition_type", GroupConditionType.ALWAYS.value)
+        try:
+            cond_type = GroupConditionType(cond_type_raw)
+        except ValueError:
+            cond_type = GroupConditionType.ALWAYS
+        cond_val = group_entry.get("condition_value")
+        if cond_type == GroupConditionType.EVERY_K:
+            try:
+                cond_val_int = max(1, int(cond_val or 1))
+            except (TypeError, ValueError):
+                cond_val_int = 1
+            cond_val = cond_val_int
+        else:
+            cond_val = None
+
+        strategy_raw = group_entry.get("strategy", GroupStrategy.SEQUENTIAL.value)
+        try:
+            strategy = GroupStrategy(strategy_raw)
+        except ValueError:
+            strategy = GroupStrategy.SEQUENTIAL
+
+        try:
+            raw_sample = group_entry.get("sample_size", 1)
+            sample_int = int(raw_sample) if raw_sample not in (None, "") else 0
+            sample_size = max(0, sample_int)  # 0 means "all apps"
+        except (TypeError, ValueError):
+            sample_size = 1
+
+        new_groups[gid] = Group(
+            id=gid,
+            name=name,
+            order=order_val,
+            condition_type=cond_type,
+            condition_value=cond_val,
+            strategy=strategy,
+            sample_size=sample_size,
+        )
+
+    # Ensure default group exists
+    if default_group_id not in new_groups:
+        new_groups[default_group_id] = device.groups.get(default_group_id) or Group(
+            id=default_group_id,
+            name="Default",
+            order=0,
+            condition_type=GroupConditionType.ALWAYS,
+            strategy=GroupStrategy.SEQUENTIAL,
+            sample_size=1,
+        )
+
+    device.groups = new_groups
+
+    # Reassign any apps that belong to missing groups
+    for app in device.apps.values():
+        if getattr(app, "group_id", default_group_id) not in device.groups:
+            app.group_id = default_group_id
+
+    # Shuffle order for random groups once
+    old_groups = device.groups or {}
+    device.groups = new_groups
+    for group in _ordered_groups(device):
+        group_apps = _apps_for_group(device, group)
+    if device.rotation_state is None:
+        device.rotation_state = RotationState()
+
+    if group.strategy == GroupStrategy.RANDOM:
+        # Force a shuffle on next rotation pass
+        device.rotation_state.group_randomized[group.id] = False
+    else:
+        device.rotation_state.group_randomized.pop(group.id, None)
+
+    if group.strategy == GroupStrategy.RANDOM:
+        # Optional initial shuffle for stability after config save
+        random.shuffle(group_apps)
+        # possibly unneeded
+        # original = [a.iname for a in group_apps]
+        # shuffled = original[:]
+        # attempts = 0
+        # while shuffled == original and attempts < 5 and len(shuffled) > 1:
+        #     shuffled = original[:]
+        #     random.shuffle(shuffled)
+        #     attempts += 1
+        # for idx, iname in enumerate(shuffled):
+        #     app = device.apps.get(iname)
+        #     if app:
+        #         app.group_order = idx
+    # Reindex group orders
+    for idx, app in enumerate(group_apps):
+        app.group_order = idx
+
+    _recompute_global_order(device)
+    device.rotation_state = RotationState()
 
 
 def create_expanded_apps_list(device: Device, apps_list: list[App]) -> list[App]:
@@ -172,17 +405,14 @@ def parse_time_input(time_str: str) -> str:
 
 def _get_app_to_display(
     device: Device,
-    last_app_index: int | None = None,
-    advance_index: bool = False,
-) -> tuple[App | None, int | None, bool, bool, bool]:
+) -> tuple[App | None, dict[str, Any] | None, bool, bool, bool]:
     """
-    Determine which app to display based on current state.
+    Determine which app to display based on current state using group-based rotation.
 
     Returns:
-        tuple: (app, new_index, is_pinned_app, is_night_mode_app, is_interstitial_app)
+        tuple: (app, selection_ctx, is_pinned_app, is_night_mode_app, is_interstitial_app)
         If no app should be displayed, returns (None, None, False, False, False)
     """
-    # if no apps return None
     if not device.apps:
         return None, None, False, False, False
 
@@ -191,84 +421,112 @@ def _get_app_to_display(
     is_night_mode_app = False
     is_interstitial_app = False
 
+    # Pinned app bypasses rotation
     if pinned_app_iname and pinned_app_iname in device.apps:
         logger.debug(f"Using pinned app: {pinned_app_iname}")
         app = device.apps[pinned_app_iname]
         is_pinned_app = True
-        # For pinned apps, we don't update last_app_index since we're not cycling
-        return (
-            app,
-            last_app_index,
-            is_pinned_app,
-            is_night_mode_app,
-            is_interstitial_app,
-        )
-    else:
-        # Normal app selection logic
-        apps_list = sorted(
-            [app for app in device.apps.values()],
-            key=lambda x: x.order,
-        )
-        is_night_mode_app = False
-        if db.get_night_mode_is_active(device) and device.night_mode_app in device.apps:
-            app = device.apps[device.night_mode_app]
-            is_night_mode_app = True
+        return app, None, is_pinned_app, is_night_mode_app, is_interstitial_app
+
+    # Night mode app bypasses rotation
+    if db.get_night_mode_is_active(device) and device.night_mode_app in device.apps:
+        app = device.apps[device.night_mode_app]
+        is_night_mode_app = True
+        return app, None, is_pinned_app, is_night_mode_app, is_interstitial_app
+
+    # Ensure default group exists and apps have group assignments
+    default_group_id = _ensure_default_group(device)
+    for app in device.apps.values():
+        if not getattr(app, "group_id", None):
+            app.group_id = default_group_id
+        if getattr(app, "group_order", None) is None:
+            app.group_order = app.order
+
+    state = device.rotation_state or RotationState()
+    device.rotation_state = state
+
+    # Attempt to find an eligible app
+    attempts = 0
+    max_attempts = max(1, len(device.apps) * 3)
+    tried_inames: set[str] = set()
+
+    while attempts < max_attempts:
+        attempts += 1
+
+        active_groups = _active_groups(device, state.loop_counter)
+        if not active_groups:
+            # Advance loop counter until we find an active group
+            state.loop_counter += 1
+            state.group_index = 0
+            state.group_run_remaining = 0
+            continue
+
+        if state.group_index >= len(active_groups):
+            state.group_index = 0
+            state.group_run_remaining = 0
+            state.loop_counter += 1
+            continue
+
+        group = active_groups[state.group_index]
+        _shuffle_group_once(device, group)
+        group_apps = _apps_for_group(device, group)
+        if not group_apps:
+            # Nothing to show for this group, move on
+            state.group_index += 1
+            state.group_run_remaining = 0
+            continue
+
+        if state.group_run_remaining <= 0:
+            desired = group.sample_size if group.sample_size and group.sample_size > 0 else len(group_apps)
+            state.group_run_remaining = min(len(group_apps), max(1, desired))
+
+        selection_ctx: dict[str, Any] | None = None
+        candidate_app: App | None = None
+
+        cursor = state.group_cursors.get(group.id, 0) % len(group_apps)
+        for offset in range(len(group_apps)):
+            idx = (cursor + offset) % len(group_apps)
+            app = group_apps[idx]
+            if app.iname in tried_inames:
+                continue
+            selection_ctx = {
+                "group_id": group.id,
+                "next_cursor": (idx + 1) % len(group_apps),
+                "strategy": group.strategy.value,
+            }
+            candidate_app = app
+            break
+
+        if candidate_app:
+            # Mark interstitial flag if this is the migrated interstitial group
+            if (
+                not candidate_app.enabled
+                or not db.get_is_app_schedule_active(candidate_app, device)
+                or candidate_app.empty_last_render
+            ):
+                tried_inames.add(candidate_app.iname)
+                continue
+            is_interstitial_app = group.id == "interstitial"
             return (
-                app,
-                last_app_index,
+                candidate_app,
+                selection_ctx,
                 is_pinned_app,
                 is_night_mode_app,
                 is_interstitial_app,
             )
-        else:
-            # Create expanded apps list with interstitial apps inserted
-            expanded_apps_list = create_expanded_apps_list(device, apps_list)
 
-            if last_app_index is None:
-                last_app_index = device.last_app_index
+        # Could not pick an app; move to next group
+        state.group_index += 1
+        state.group_run_remaining = 0
+        tried_inames.update(app.iname for app in group_apps)
 
-            # Handle compatibility: if the index is too large for the expanded list,
-            # it might be from the old system (before interstitial apps)
-            if last_app_index >= len(expanded_apps_list):
-                # If interstitial is enabled, the old index might be valid for the original apps_list
-                if device.interstitial_enabled and last_app_index < len(apps_list):
-                    # Use the original apps_list for backward compatibility
-                    app = apps_list[last_app_index]
-                else:
-                    # Reset to 0 if index is completely invalid
-                    app = expanded_apps_list[0]
-                    last_app_index = 0
-            else:
-                app = expanded_apps_list[last_app_index]
-
-            # Check if this is at an interstitial position
-            # Interstitial positions are at odd indices (1, 3, 5, etc.)
-            if (
-                device.interstitial_enabled
-                and device.interstitial_app
-                and device.interstitial_app in device.apps
-                and app.iname == device.interstitial_app
-            ):
-                # Check if we're at an odd index (interstitial position)
-                is_interstitial_app = last_app_index % 2 == 1
-
-            # Calculate new index if advancing
-            new_index = last_app_index
-            if advance_index:
-                if last_app_index + 1 < len(expanded_apps_list):
-                    new_index = last_app_index + 1
-                else:
-                    new_index = 0  # Reset to beginning of list
-
-            return app, new_index, is_pinned_app, is_night_mode_app, is_interstitial_app
+    return None, None, False, False, False
 
 
 def next_app_logic(
     db_conn: sqlite3.Connection,
     user: User,
     device: Device,
-    last_app_index: int | None = None,
-    recursion_depth: int = 0,
 ) -> Response:
     device_id = device.id
     # first check for a pushed file starting with __ and just return that and then delete it.
@@ -290,124 +548,81 @@ def next_app_logic(
         logger.debug("Brightness is 0, returning default image")
         return send_default_image(device)
 
-    # For /next endpoint: advance the index FIRST, then get the app to display
-    # This ensures we return the NEXT app, not the current one
-    if last_app_index is None:
-        last_app_index = device.last_app_index
+    max_attempts = max(1, len(device.apps) * 4)
+    tried_inames: set[str] = set()
 
-    # Get the apps list from the already-fetched device
-    apps_list = sorted([app for app in device.apps.values()], key=lambda x: x.order)
-    expanded_apps_list = create_expanded_apps_list(device, apps_list)
+    for _ in range(max_attempts):
+        app, selection_ctx, is_pinned_app, is_night_mode_app, is_interstitial_app = (
+            _get_app_to_display(device)
+        )
 
-    if recursion_depth > len(expanded_apps_list):
-        logger.warning("Maximum recursion depth exceeded, sending default image")
-        return send_default_image(device)
+        if app is None:
+            return send_default_image(device)
 
-    # Calculate the next index
-    if last_app_index + 1 < len(expanded_apps_list):
-        next_index = last_app_index + 1
-    else:
-        next_index = 0  # Reset to beginning of list
+        if app.iname in tried_inames:
+            continue
 
-    # Get the app at the next index (without advancing further)
-    app, _, is_pinned_app, is_night_mode_app, is_interstitial_app = _get_app_to_display(
-        device, next_index, advance_index=False
-    )
+        # Final eligibility check for non-bypass cases
+        if (
+            not is_pinned_app
+            and not is_night_mode_app
+            and not is_interstitial_app
+            and (not app.enabled or not db.get_is_app_schedule_active(app, device))
+        ):
+            tried_inames.add(app.iname)
+            continue
 
-    if app is None:
-        return send_default_image(device)
-
-    # For pinned apps, always display them regardless of enabled/schedule status
-    # For interstitial apps at interstitial positions, always display them
-    # For interstitial apps at regular positions, check if enabled
-    # For other apps, check if they should be displayed
-    if (
-        not is_pinned_app
-        and not is_night_mode_app
-        and not is_interstitial_app  # Skip enabled check if at interstitial position
-        and (not app.enabled or not db.get_is_app_schedule_active(app, device))
-    ):
-        # Pass next_index directly since it already points to the next app
-        return next_app_logic(db_conn, user, device, next_index, recursion_depth + 1)
-
-    # If the app is the interstitial app but we're NOT at an interstitial position,
-    # check if it's enabled for regular rotation
-    if (
-        app.iname == device.interstitial_app
-        and device.interstitial_app in device.apps
-        and not is_interstitial_app
-        and not app.enabled
-    ):
-        # Interstitial app at regular position is disabled - skip it
-        return next_app_logic(db_conn, user, device, next_index, recursion_depth + 1)
-
-    # NEW: Skip interstitial app if the previous regular app was skipped
-    # If we're at an interstitial position and the previous regular app (at index-1) would be skipped,
-    # then we should skip this interstitial app too to avoid showing it in isolation
-    if is_interstitial_app:
-        # We're at an interstitial position (odd index)
-        # Check if the previous regular app (at next_index - 1) would be skipped
-        prev_index = next_index - 1
-        if prev_index >= 0 and prev_index < len(expanded_apps_list):
-            prev_app = expanded_apps_list[prev_index]
-            # Check if the previous app would be skipped
-            if prev_app.iname in device.apps:
-                prev_app_obj = device.apps[prev_app.iname]
-                # Check if previous app would be skipped (enabled, schedule, or empty render)
-                # Note: We don't call possibly_render here as it's expensive and unnecessary
-                # since we'll discover empty renders when we try to display the app anyway
-                if (
-                    not prev_app_obj.enabled
-                    or not db.get_is_app_schedule_active(prev_app_obj, device)
-                    or prev_app_obj.empty_last_render
-                ):
-                    # Previous app would be skipped - skip this interstitial too
-                    return next_app_logic(
-                        db_conn, user, device, next_index, recursion_depth + 1
+        # Render or fetch existing image
+        if not possibly_render(db_conn, user, device_id, app) or app.empty_last_render:
+            tried_inames.add(app.iname)
+            if getattr(device, "pinned_app", None) == app.iname:
+                logger.info(f"Unpinning app {app.iname} because fail or empty render")
+                try:
+                    with db.db_transaction(db_conn) as cursor:
+                        db.update_device_field(
+                            cursor, user.username, device.id, "pinned_app", ""
+                        )
+                    device.pinned_app = ""
+                except sqlite3.Error as e:
+                    logger.error(
+                        f"Failed to unpin app for device {device.id}: {e}"
                     )
+            # Mark for future skips
+            app.empty_last_render = True
+            continue
 
-    if not possibly_render(db_conn, user, device_id, app) or app.empty_last_render:
-        # App failed to render or had empty render - skip it.
-        # If this is a pinned app we should unpin it because it's not Active
-        # pinned app is set as the app iname in the device object, we need to clear it.
-        if getattr(device, "pinned_app", None) == app.iname:
-            logger.info(f"Unpinning app {app.iname} because fail or empty render")
-            try:
-                with db.db_transaction(db_conn) as cursor:
-                    db.update_device_field(
-                        cursor, user.username, device.id, "pinned_app", ""
-                    )
-                # Keep the in-memory object in sync
-                device.pinned_app = ""
-            except sqlite3.Error as e:
-                logger.error(f"Failed to unpin app for device {device.id}: {e}")
+        # Resolve path
+        if app.pushed:
+            webp_path = (
+                db.get_device_webp_dir(device_id) / "pushed" / f"{app.iname}.webp"
+            )
+        else:
+            webp_path = db.get_device_webp_dir(device_id) / f"{app.name}-{app.iname}.webp"
 
-        # Pass next_index directly since it already points to the next app
-        return next_app_logic(db_conn, user, device, next_index, recursion_depth + 1)
+        if not webp_path.exists() or webp_path.stat().st_size == 0:
+            tried_inames.add(app.iname)
+            continue
 
-    if app.pushed:
-        webp_path = db.get_device_webp_dir(device_id) / "pushed" / f"{app.iname}.webp"
-    else:
-        webp_path = db.get_device_webp_dir(device_id) / f"{app.name}-{app.iname}.webp"
-
-    if webp_path.exists() and webp_path.stat().st_size > 0:
-        # App rendered successfully - display it and save the index
+        # Successful render
         response = send_image(webp_path, device, app)
-        # Atomically save the next_index as the new last_app_index
-        try:
-            with db.db_transaction(db_conn) as cursor:
-                db.update_device_field(
-                    cursor, user.username, device.id, "last_app_index", next_index
-                )
-            # Keep the in-memory object in sync for the current request
-            device.last_app_index = next_index
-        except sqlite3.Error as e:
-            logger.error(f"Failed to update last_app_index for device {device.id}: {e}")
+
+        state_changed = False
+        # Advance rotation state only for non-bypass cases
+        if selection_ctx and not (is_pinned_app or is_night_mode_app):
+            _commit_rotation_success(device, selection_ctx)
+            state_changed = True
+
+        # Persist rotation state
+        if state_changed:
+            try:
+                db.save_user(db_conn, user)
+            except Exception as e:  # pragma: no cover - defensive
+                logger.error(f"Failed to persist rotation state for {device.id}: {e}")
+
         return response
 
-    # WebP file doesn't exist or is empty - skip this app
-    # Pass next_index directly since it already points to the next app
-    return next_app_logic(db_conn, user, device, next_index, recursion_depth + 1)
+    logger.warning("Exhausted attempts to find eligible app, sending default image")
+    return send_default_image(device)
 
 
 @router.get("/")
@@ -532,6 +747,7 @@ def create_post(
         default_interval=10,
         notes=form_data.notes or "",
     )
+    _ensure_default_group(device)
 
     if form_data.location and form_data.location != "{}":
         try:
@@ -585,6 +801,7 @@ def update(
     night_brightness_ui = device.night_brightness.to_ui_scale(custom_scale)
 
     available_locales = sorted(localedata.locale_identifiers())
+    _ensure_default_group(device)
 
     return templates.TemplateResponse(
         request,
@@ -604,6 +821,7 @@ def update(
                 if k != ColorFilter.INHERIT.value
             },
             "device_type_choices": DEVICE_TYPE_CHOICES,
+            "groups": _ordered_groups(device),
         },
     )
 
@@ -716,6 +934,7 @@ class DeviceUpdateFormData(BaseModel):
     interstitial_app: str | None = None
     color_filter: ColorFilter | None = None
     night_color_filter: ColorFilter | None = None
+    groups_json: str | None = None
 
 
 @router.post("/{device_id}/update")
@@ -743,6 +962,8 @@ def update_post(
             url=request.url_for("update", device_id=device.id).path,
             status_code=status.HTTP_302_FOUND,
         )
+
+    _ensure_default_group(device)
 
     device.name = form_data.name
     device.type = form_data.device_type
@@ -843,6 +1064,10 @@ def update_post(
                 flash(request, _("Invalid location"))
         except json.JSONDecodeError as e:
             flash(request, _("Location JSON error {error}").format(error=e))
+
+    _apply_groups_payload(device, form_data.groups_json)
+    _recompute_global_order(device)
+    device.rotation_state = RotationState()
 
     db.save_user(db_conn, user)
 
@@ -981,6 +1206,13 @@ def addapp_post(
         # User explicitly set a value, or recommended_interval is also 10
         final_uinterval = uinterval
 
+    default_group_id = _ensure_default_group(device)
+    existing_in_group = [
+        a
+        for a in device.apps.values()
+        if getattr(a, "group_id", default_group_id) == default_group_id
+    ]
+
     app = App(
         id=app_details.id or "",
         name=name,
@@ -994,11 +1226,27 @@ def addapp_post(
         display_time=display_time if display_time is not None else 0,
         notes=notes or "",
         order=len(device.apps),
+        group_id=default_group_id,
+        group_order=0,  # Will set below based on strategy
     )
 
     logger.info(f"Created app with uinterval={app.uinterval}")
 
     device.apps[iname] = app
+    default_group = device.groups.get(default_group_id)
+    if default_group and default_group.strategy == GroupStrategy.RANDOM:
+        import random
+
+        insert_idx = random.randint(0, len(existing_in_group))
+        for member in existing_in_group:
+            if member.group_order >= insert_idx:
+                member.group_order += 1
+        app.group_order = insert_idx
+    else:
+        app.group_order = len(existing_in_group)
+
+    _recompute_global_order(device)
+    device.rotation_state = RotationState()
     db.save_user(db_conn, user)
 
     if app.path and Path(app.path).suffix.lower() == ".webp":
@@ -1167,6 +1415,8 @@ def deleteapp(
         webp_path.unlink()
 
     device.apps.pop(iname)
+    _recompute_global_order(device)
+    device.rotation_state = RotationState()
     db.save_user(db_conn, user)
     return RedirectResponse(
         url=request.url_for("index"), status_code=status.HTTP_302_FOUND
@@ -1215,6 +1465,8 @@ def duplicate_app(
     device = device_and_app.device
     device_id = device.id
 
+    _ensure_default_group(device)
+
     # Get the original app
     original_app = device_and_app.app
 
@@ -1258,25 +1510,40 @@ def duplicate_app(
         recurrence_end_date=original_app.recurrence_end_date,
         pushed=original_app.pushed,
         order=0,  # Will be set below
+        group_id=getattr(original_app, "group_id", default_group_id),
+        group_order=0,
     )
 
-    # Get all apps and sort by order to find the original app's position
-    apps_list = list(device.apps.values())
-    apps_list.sort(key=lambda x: x.order)
+    default_group_id = getattr(Device, "DEFAULT_GROUP_ID", "default")
+    duplicated_app.group_id = (
+        getattr(original_app, "group_id", default_group_id) or default_group_id
+    )
 
-    # Find the original app's position
-    original_order = original_app.order
+    # Reindex within the group to insert after the original
+    peers = [
+        app
+        for app in device.apps.values()
+        if getattr(app, "group_id", default_group_id) == duplicated_app.group_id
+    ]
+    peers.sort(key=lambda a: (getattr(a, "group_order", a.order), a.iname))
+    target_group = device.groups.get(duplicated_app.group_id)
+    if target_group and target_group.strategy == GroupStrategy.RANDOM:
+        import random
 
-    # Update order for all apps that come after the original app
-    for app_item in apps_list:
-        if app_item.order > original_order:
-            app_item.order = app_item.order + 1
-
-    # Set the duplicate app's order to be right after the original
-    duplicated_app.order = original_order + 1
-
-    # Add the duplicated app to the device
+        insert_idx = random.randint(0, len(peers))
+        for peer in peers:
+            if peer.group_order >= insert_idx:
+                peer.group_order += 1
+        duplicated_app.group_order = insert_idx
+    else:
+        original_group_order = getattr(original_app, "group_order", original_app.order)
+        for peer in peers:
+            if getattr(peer, "group_order", peer.order) > original_group_order:
+                peer.group_order = getattr(peer, "group_order", peer.order) + 1
+        duplicated_app.group_order = original_group_order + 1
     device.apps[new_iname] = duplicated_app
+    _recompute_global_order(device)
+    device.rotation_state = RotationState()
 
     # Save the user data first
     db.save_user(db_conn, user)
@@ -1327,6 +1594,63 @@ def toggle_enabled(
     return RedirectResponse(
         url=request.url_for("index"), status_code=status.HTTP_302_FOUND
     )
+
+
+@router.post("/{device_id}/{iname}/update_group")
+def update_app_group(
+    device_id: DeviceID,
+    iname: str,
+    group_id: str = Form(...),
+    user: User = Depends(manager),
+    db_conn: sqlite3.Connection = Depends(get_db),
+) -> Response:
+    """Update the group membership for an app."""
+    device = user.devices.get(device_id)
+    if not device:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    if iname not in device.apps:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="App not found")
+
+    _ensure_default_group(device)
+    app = device.apps[iname]
+    default_group_id = getattr(Device, "DEFAULT_GROUP_ID", "default")
+    target_group_id = group_id if group_id in device.groups else default_group_id
+    current_group_id = getattr(app, "group_id", default_group_id) or default_group_id
+
+    if target_group_id != current_group_id:
+        old_group_members = [
+            member
+            for member in device.apps.values()
+            if getattr(member, "group_id", default_group_id) == current_group_id
+            and member.iname != iname
+        ]
+        old_group_members.sort(key=lambda a: (getattr(a, "group_order", a.order), a.iname))
+        for idx, member in enumerate(old_group_members):
+            member.group_order = idx
+
+        app.group_id = target_group_id
+        new_group_members = [
+            member
+            for member in device.apps.values()
+            if getattr(member, "group_id", default_group_id) == target_group_id
+            and member.iname != iname
+        ]
+        target_group = device.groups.get(target_group_id)
+        if target_group and target_group.strategy == GroupStrategy.RANDOM:
+            import random
+
+            insert_idx = random.randint(0, len(new_group_members))
+            for member in new_group_members:
+                if member.group_order >= insert_idx:
+                    member.group_order += 1
+            app.group_order = insert_idx
+        else:
+            app.group_order = len(new_group_members)
+
+    _recompute_global_order(device)
+    device.rotation_state = RotationState()
+    db.save_user(db_conn, user)
+    return Response("OK", status_code=status.HTTP_200_OK)
 
 
 @router.post("/{device_id}/{iname}/moveapp")
@@ -1414,6 +1738,7 @@ class AppUpdateFormData(BaseModel):
     """Represents the form data for updating an app."""
 
     name: str
+    group_id: str | None = None
     uinterval: Annotated[int | None, BeforeValidator(empty_str_to_none)] = None
     display_time: int = 0
     notes: str | None = None
@@ -1467,6 +1792,8 @@ def configapp(
 
     schema_json = get_schema(Path(app.path), 64, 32, device.supports_2x())
     schema = json.loads(schema_json) if schema_json else None
+    _ensure_default_group(device)
+
     return templates.TemplateResponse(
         request,
         "manager/configapp.html",
@@ -1479,6 +1806,8 @@ def configapp(
             "user": user,
             "form": {},
             "color_filter_choices": COLOR_FILTER_CHOICES,
+            "groups": _ordered_groups(device),
+            "default_group_id": getattr(Device, "DEFAULT_GROUP_ID", "default"),
         },
     )
 
@@ -1563,6 +1892,40 @@ async def configapp_post(
     # Update app attributes
     for key, value in update_data.items():
         setattr(app, key, value)
+
+    # Handle group reassignment and ordering
+    _ensure_default_group(device)
+    default_group_id = getattr(Device, "DEFAULT_GROUP_ID", "default")
+    target_group_id = submission.group_id or getattr(app, "group_id", None) or default_group_id
+    if target_group_id not in device.groups:
+        target_group_id = default_group_id
+
+    previous_group_id = getattr(app, "group_id", None) or default_group_id
+    if target_group_id != previous_group_id:
+        # Reindex old group
+        old_group_members = [
+            member
+            for member in device.apps.values()
+            if getattr(member, "group_id", default_group_id) == previous_group_id
+            and member.iname != app.iname
+        ]
+        old_group_members.sort(key=lambda a: (getattr(a, "group_order", a.order), a.iname))
+        for idx, member in enumerate(old_group_members):
+            member.group_order = idx
+
+        app.group_id = target_group_id
+        new_group_members = [
+            member
+            for member in device.apps.values()
+            if getattr(member, "group_id", default_group_id) == target_group_id
+            and member.iname != app.iname
+        ]
+        app.group_order = len(new_group_members)
+    else:
+        app.group_id = target_group_id
+
+    _recompute_global_order(device)
+    device.rotation_state = RotationState()
 
     # --- Update App Config (from original configapp_post) ---
     app.config = submission.config
@@ -2351,6 +2714,7 @@ async def import_device_post(
             return RedirectResponse(
                 url=request.url_for("import_device"), status_code=status.HTTP_302_FOUND
             )
+        _ensure_default_group(device)
         device.img_url = str(request.url_for("next_app", device_id=device_id))
         device.ws_url = str(request.url_for("websocket_endpoint", device_id=device_id))
         user.devices[device.id] = device
@@ -2431,7 +2795,7 @@ def currentwebp(
 
     # Use helper function to get the app to display, without advancing the index
     app, _, is_pinned_app, is_night_mode_app, is_interstitial_app = _get_app_to_display(
-        device, advance_index=False
+        device
     )
 
     if app is None:
@@ -2539,6 +2903,8 @@ def duplicate_app_to_device(
     if not source_device or not target_device:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
+    _ensure_default_group(target_device)
+
     if iname not in source_device.apps:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="App not found"
@@ -2568,32 +2934,43 @@ def duplicate_app_to_device(
         },
     )
 
-    # Logic to insert at correct position in target device
-    # Get all apps sorted by order
-    apps_list = list(target_device.apps.values())
-    apps_list.sort(key=lambda x: x.order)
-
-    # Find insertion point
-    target_idx = -1
+    default_group_id = _ensure_default_group(target_device)
+    target_group_id = default_group_id
     if target_iname and target_iname in target_device.apps:
-        for i, app_item in enumerate(apps_list):
-            if app_item.iname == target_iname:
-                target_idx = i
-                break
+        target_group_id = (
+            getattr(target_device.apps[target_iname], "group_id", default_group_id)
+            or default_group_id
+        )
+    duplicated_app.group_id = target_group_id
 
-    if target_idx != -1:
-        insert_idx = target_idx + 1 if insert_after else target_idx
-        apps_list.insert(insert_idx, duplicated_app)
+    peers = [
+        app
+        for app in target_device.apps.values()
+        if getattr(app, "group_id", default_group_id) == target_group_id
+    ]
+    peers.sort(key=lambda a: (getattr(a, "group_order", a.order), a.iname))
+
+    target_group = target_device.groups.get(target_group_id)
+    if target_group and target_group.strategy == GroupStrategy.RANDOM:
+        import random
+
+        insert_idx = random.randint(0, len(peers))
     else:
-        # If no valid target found or empty list, append to end
-        apps_list.append(duplicated_app)
+        insert_idx = len(peers)
+        if target_iname and target_iname in target_device.apps:
+            target_idx = next(
+                (i for i, app in enumerate(peers) if app.iname == target_iname), -1
+            )
+            if target_idx != -1:
+                insert_idx = target_idx + 1 if insert_after else target_idx
 
-    # Update order for all apps
-    for i, app_item in enumerate(apps_list):
-        app_item.order = i
+    peers.insert(insert_idx, duplicated_app)
+    for idx, app in enumerate(peers):
+        app.group_order = idx
 
-    # Add the duplicated app to the target device
     target_device.apps[new_iname] = duplicated_app
+    _recompute_global_order(target_device)
+    target_device.rotation_state = RotationState()
 
     # If the app is a pushed app (uploaded image), copy the image file
     if original_app.pushed:
@@ -2645,51 +3022,65 @@ def reorder_apps(
             status_code=status.HTTP_400_BAD_REQUEST, detail="App not found"
         )
 
-    # Convert apps_dict to a list of app tuples (iname, app_data)
-    apps_list = list(apps_dict.items())
+    default_group_id = getattr(Device, "DEFAULT_GROUP_ID", "default")
+    dragged_app = apps_dict[dragged_iname]
+    target_app = apps_dict[target_iname]
 
-    # Sort the list by app.order, then by iname for stability if orders are not unique
-    apps_list.sort(key=lambda x: (getattr(x[1], "order", 0), x[0]))
+    dragged_group = getattr(dragged_app, "group_id", default_group_id) or default_group_id
+    target_group = getattr(target_app, "group_id", default_group_id) or default_group_id
+    if target_group not in device.groups:
+        target_group = default_group_id
+    if dragged_group not in device.groups:
+        dragged_group = default_group_id
 
-    # Find the indices of the dragged and target apps
-    dragged_idx = -1
-    target_idx = -1
+    # If crossing groups, remove from old group and reindex peers
+    if dragged_group != target_group:
+        old_peers = [
+            app
+            for app in apps_dict.values()
+            if getattr(app, "group_id", default_group_id) == dragged_group
+            and app.iname != dragged_iname
+        ]
+        old_peers.sort(key=lambda a: (getattr(a, "group_order", a.order), a.iname))
+        for idx, app in enumerate(old_peers):
+            app.group_order = idx
+        dragged_app.group_id = target_group
 
-    for i, (app_iname, app_data) in enumerate(apps_list):
-        if app_iname == dragged_iname:
-            dragged_idx = i
-        if app_iname == target_iname:
-            target_idx = i
+    # Work within the target group
+    target_peers = [
+        app
+        for app in apps_dict.values()
+        if getattr(app, "group_id", default_group_id) == target_group
+    ]
+    # Ensure dragged app is present
+    if dragged_app not in target_peers:
+        target_peers.append(dragged_app)
+
+    target_peers.sort(key=lambda a: (getattr(a, "group_order", a.order), a.iname))
+
+    dragged_idx = next((i for i, app in enumerate(target_peers) if app.iname == dragged_iname), -1)
+    target_idx = next((i for i, app in enumerate(target_peers) if app.iname == target_iname), -1)
 
     if dragged_idx == -1 or target_idx == -1:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="App not found in list"
+            status_code=status.HTTP_400_BAD_REQUEST, detail="App not found in group"
         )
 
-    # Don't allow moving to the same position
     if dragged_idx == target_idx:
         return Response("OK", status_code=status.HTTP_200_OK)
 
-    # Calculate the new position
-    if insert_after:
-        new_idx = target_idx + 1
-    else:
-        new_idx = target_idx
-
-    # Adjust for the fact that we're removing the dragged item first
+    new_idx = target_idx + 1 if insert_after else target_idx
     if dragged_idx < new_idx:
         new_idx -= 1
 
-    # Move the app
-    moved_app = apps_list.pop(dragged_idx)
-    apps_list.insert(new_idx, moved_app)
+    moved_app = target_peers.pop(dragged_idx)
+    target_peers.insert(new_idx, moved_app)
 
-    # Update 'order' attribute for all apps
-    logger.info(f"Reordering apps for device {device_id}")
-    for i, (app_iname, app_data) in enumerate(apps_list):
-        logger.info(f"Setting {app_iname} order to {i} (was {app_data.order})")
-        app_data.order = i
+    for idx, app in enumerate(target_peers):
+        app.group_order = idx
 
+    _recompute_global_order(device)
+    device.rotation_state = RotationState()
     db.save_user(db_conn, user)
     logger.info("Saved user after reordering apps")
 

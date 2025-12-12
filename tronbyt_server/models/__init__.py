@@ -19,6 +19,10 @@ from .device import (
     Location,
     ProtocolType,
     Brightness,
+    Group,
+    GroupConditionType,
+    GroupStrategy,
+    RotationState,
     parse_custom_brightness_scale,
 )
 from .user import User, ThemePreference
@@ -67,4 +71,8 @@ __all__ = [
     "parse_custom_brightness_scale",
     "COLOR_FILTER_CHOICES",
     "ColorFilter",
+    "Group",
+    "GroupConditionType",
+    "GroupStrategy",
+    "RotationState",
 ]

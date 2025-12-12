@@ -112,6 +112,8 @@ class App(BaseModel):
     enabled: bool = True
     pushed: bool = False
     order: int = 0  # Order in the app list
+    group_id: str | None = None  # Group identifier for grouped rotation
+    group_order: int = 0  # Order within the group
     last_render: int = 0
     last_render_duration: timedelta = timedelta(seconds=0)
     path: str | None = None  # Path to the app file

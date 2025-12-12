@@ -264,6 +264,32 @@ function toggleEnabled(deviceId, iname) {
     });
 }
 
+// AJAX function to update app group
+function updateAppGroup(deviceId, iname, groupId) {
+  const formData = new URLSearchParams();
+  formData.append('group_id', groupId);
+
+  fetch(`/${deviceId}/${iname}/update_group`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: formData.toString()
+  })
+    .then(response => {
+      if (!response.ok) {
+        console.error('Failed to update group');
+        alert('Failed to update group. Please try again.');
+      } else {
+        refreshAppsList(deviceId, iname);
+      }
+    })
+    .catch((error) => {
+      console.error('Unexpected error:', error);
+      alert('An error occurred while updating the group. Please try again.');
+    });
+}
+
 // AJAX function to duplicate an app
 function duplicateApp(deviceId, iname) {
   fetch(`/${deviceId}/${iname}/duplicate`, {

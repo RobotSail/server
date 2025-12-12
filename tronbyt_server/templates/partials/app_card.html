@@ -43,6 +43,17 @@
           ({{ _('in') }} {{ app.last_render_duration|duration(request.state.babel.locale) }})
           {% endif %}
         </p>
+        <p>
+          {{ _('Playlist:') }}
+          <select onchange="updateAppGroup('{{ device.id }}', '{{ app.iname }}', this.value)" class="app-group-select">
+            {% for group in device.groups.values()|sort(attribute='order') %}
+            <option value="{{ group.id }}"
+              {% if (app.group_id and app.group_id == group.id) or (not app.group_id and group.id == 'default') %}selected{% endif %}>
+              {{ group.name }}
+            </option>
+            {% endfor %}
+          </select>
+        </p>
         {% if app.display_time != 0 %}
         <p>{{ _('Display Time (secs):') }} {{ app.display_time }}</p>
         {% endif %}

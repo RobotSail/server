@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from enum import Enum
-from typing import Annotated, Any, Self
+from typing import Annotated, Any, Self, ClassVar
 from zoneinfo import ZoneInfo
 import functools
 
@@ -255,6 +255,42 @@ class ProtocolType(str, Enum):
     WS = "WS"
 
 
+class GroupConditionType(str, Enum):
+    """How a group decides when to display."""
+
+    ALWAYS = "always"
+    EVERY_K = "every_k"
+
+
+class GroupStrategy(str, Enum):
+    """How a group orders its apps."""
+
+    SEQUENTIAL = "sequential"
+    RANDOM = "random"
+
+
+class Group(BaseModel):
+    """Configuration for a group of apps."""
+
+    id: str
+    name: str
+    order: int = 0
+    condition_type: GroupConditionType = GroupConditionType.ALWAYS
+    condition_value: int | None = None  # Used when condition_type == every_k
+    strategy: GroupStrategy = GroupStrategy.SEQUENTIAL
+    sample_size: int = 1
+
+
+class RotationState(BaseModel):
+    """Persistent rotation cursors for group-based rotation."""
+
+    loop_counter: int = 0
+    group_index: int = 0
+    group_run_remaining: int = 0
+    group_cursors: dict[str, int] = {}
+    group_randomized: dict[str, bool] = {}
+
+
 class DeviceInfoBase(BaseModel):
     """Pydantic model for device information that is reported by the device."""
 
@@ -304,6 +340,9 @@ class Device(BaseModel):
 
     model_config = ConfigDict(validate_assignment=True)
 
+    # Default group identifier used for migration and new devices
+    DEFAULT_GROUP_ID: ClassVar[str] = "default"
+
     id: DeviceID
     name: str = ""
     type: DeviceType = DEFAULT_DEVICE_TYPE
@@ -331,6 +370,8 @@ class Device(BaseModel):
     locale: str | None = None
     location: Location | None = None
     apps: dict[str, App] = {}
+    groups: dict[str, Group] = {}
+    rotation_state: RotationState = Field(default_factory=RotationState)
     last_app_index: int = 0
     pinned_app: str | None = None  # iname of the pinned app, if any
     interstitial_enabled: bool = False  # whether interstitial app feature is enabled

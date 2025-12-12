@@ -6,6 +6,48 @@
   <h1 class="page-title">{% block title %}{{ _('Edit Device') }}: "{{ device.name }}"{% endblock %}</h1>
   <div id="header-buttons"></div>
 </div>
+<style>
+  .group-row {
+    border: 1px solid #ddd;
+    border-radius: 8px;
+    padding: 12px;
+    margin-bottom: 12px;
+    background: #f8f8f8;
+  }
+  .group-row-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 8px;
+  }
+  .group-row-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .group-field label {
+    display: block;
+    margin-bottom: 4px;
+    font-weight: 600;
+  }
+  .group-field input[type="text"],
+  .group-field input[type="number"] {
+    width: 100%;
+    max-width: 320px;
+  }
+  @media (prefers-color-scheme: dark) {
+    .group-row {
+      background: #1f1f1f;
+      border-color: #333;
+    }
+    .group-row-header strong {
+      color: #f0f0f0;
+    }
+    .group-row-body label {
+      color: #e0e0e0;
+    }
+  }
+</style>
 <script>
   function setBrightnessUpdate(brightness) {
     document.getElementById('brightness').value = brightness;
@@ -43,6 +85,164 @@
     });
   }
 
+  function refreshGroupButtons() {
+    const rows = document.querySelectorAll('#groups-container .group-row');
+    rows.forEach((row, idx) => {
+      const up = row.querySelector('.group-move-up');
+      const down = row.querySelector('.group-move-down');
+      if (up) up.disabled = idx === 0;
+      if (down) down.disabled = idx === rows.length - 1;
+    });
+  }
+
+  function initGroupRows() {
+    document.querySelectorAll('#groups-container .group-row').forEach(row => {
+      const displayAll = row.querySelector('.group-display-all');
+      const sampleWrapper = row.querySelector('.group-sample-wrapper');
+      if (displayAll && sampleWrapper) {
+        sampleWrapper.style.display = displayAll.checked ? 'none' : 'block';
+      }
+      const showEvery = row.querySelector('.group-show-every');
+      const conditionWrapper = row.querySelector('.group-condition-wrapper');
+      if (showEvery && conditionWrapper) {
+        conditionWrapper.style.display = showEvery.checked ? 'none' : 'block';
+      }
+    });
+  }
+
+  function addGroupRow() {
+    const container = document.getElementById('groups-container');
+    const div = document.createElement('div');
+    const newId = `group-${Date.now()}`;
+    div.className = 'group-row';
+    div.dataset.groupId = newId;
+    div.innerHTML = `
+      <input type="hidden" class="group-id" value="${newId}">
+      <div class="group-row-header">
+        <strong>{{ _('Order') }} ${container.children.length + 1}</strong>
+        <div class="group-row-actions">
+          <button type="button" class="w3-button w3-small group-move-up" onclick="moveGroupRow(this, -1)">▲</button>
+          <button type="button" class="w3-button w3-small group-move-down" onclick="moveGroupRow(this, 1)">▼</button>
+          <button type="button" class="w3-button w3-small w3-red" onclick="removeGroupRow(this)" aria-label="{{ _('Delete group') }}">✕</button>
+        </div>
+      </div>
+      <div class="group-row-body">
+        <div class="group-field">
+          <label>{{ _('Name') }}</label>
+          <input type="text" class="group-name" value="">
+        </div>
+        <div class="group-field">
+          <label>
+            <input type="checkbox" class="group-shuffle">
+            {{ _('Shuffle') }}
+          </label>
+        </div>
+        <div class="group-field">
+          <label>
+            <input type="checkbox" class="group-display-all" checked>
+            {{ _('Display every app each iteration') }}
+          </label>
+          <div class="group-sample-wrapper" style="display:none;">
+            <label>{{ _('Number of apps to display at a time') }}</label>
+            <input type="number" min="1" class="group-sample" value="1">
+          </div>
+        </div>
+        <div class="group-field">
+          <label>
+            <input type="checkbox" class="group-show-every" checked>
+            {{ _('Show this playlist every time') }}
+          </label>
+          <div class="group-condition-wrapper" style="display:none;">
+            <label>{{ _('Show this playlist once every N loops') }}</label>
+            <input type="number" min="1" class="group-condition-value" value="2">
+          </div>
+        </div>
+      </div>
+    `;
+    container.appendChild(div);
+    refreshGroupButtons();
+  }
+
+  function moveGroupRow(button, direction) {
+    const row = button.closest('.group-row');
+    const container = document.getElementById('groups-container');
+    const rows = Array.from(container.children);
+    const idx = rows.indexOf(row);
+    const targetIdx = idx + direction;
+    if (targetIdx < 0 || targetIdx >= rows.length) return;
+    if (direction < 0) {
+      container.insertBefore(row, rows[targetIdx]);
+    } else {
+      container.insertBefore(row, rows[targetIdx].nextSibling);
+    }
+    refreshGroupButtons();
+  }
+
+  function removeGroupRow(button) {
+    const row = button.closest('.group-row');
+    const groupId = row.querySelector('.group-id')?.value;
+    if (groupId === 'default') return;
+    row.remove();
+    refreshGroupButtons();
+  }
+
+  function serializeGroups() {
+    const rows = document.querySelectorAll('#groups-container .group-row');
+    const groups = [];
+    rows.forEach((row, idx) => {
+      const shuffle = row.querySelector('.group-shuffle')?.checked || false;
+      const displayAll = row.querySelector('.group-display-all')?.checked || false;
+      const sampleInput = row.querySelector('.group-sample');
+      const showEvery = row.querySelector('.group-show-every')?.checked || false;
+      const conditionInput = row.querySelector('.group-condition-value');
+      let conditionType = 'always';
+      let conditionValue = null;
+      if (!showEvery) {
+        const raw = parseInt(conditionInput?.value || '2', 10);
+        if (isNaN(raw) || raw <= 1) {
+          conditionType = 'always';
+          conditionValue = null;
+        } else {
+          conditionType = 'every_k';
+          conditionValue = raw;
+        }
+      }
+      const sampleSize = displayAll
+        ? 0
+        : Math.max(1, parseInt(sampleInput?.value || '1', 10));
+      groups.push({
+        id: row.querySelector('.group-id')?.value || `group-${idx}`,
+        name: row.querySelector('.group-name')?.value || '',
+        order: idx,
+        condition_type: conditionType,
+        condition_value: conditionValue,
+        strategy: shuffle ? 'random' : 'sequential',
+        sample_size: sampleSize,
+      });
+    });
+    const hidden = document.getElementById('groups_json');
+    if (hidden) {
+      hidden.value = JSON.stringify(groups);
+    }
+  }
+
+  document.addEventListener('change', (event) => {
+    if (event.target.classList.contains('group-display-all')) {
+      const row = event.target.closest('.group-row');
+      const wrapper = row.querySelector('.group-sample-wrapper');
+      if (wrapper) {
+        wrapper.style.display = event.target.checked ? 'none' : 'block';
+      }
+    }
+    if (event.target.classList.contains('group-show-every')) {
+      const row = event.target.closest('.group-row');
+      const wrapper = row.querySelector('.group-condition-wrapper');
+      if (wrapper) {
+        wrapper.style.display = event.target.checked ? 'none' : 'block';
+      }
+    }
+  });
+
   // Move buttons to header on page load
   document.addEventListener('DOMContentLoaded', function() {
     const headerButtons = document.getElementById('header-buttons');
@@ -72,6 +272,8 @@
 
     headerButtons.appendChild(saveBtn);
     headerButtons.appendChild(deleteBtn);
+    refreshGroupButtons();
+    initGroupRows();
   });
 </script>
 {% endblock %}
@@ -272,6 +474,65 @@
         </tr>
       </table>
     </div>
+  </div>
+
+  <div class="device-settings-section">
+    <h2>{{ _('Playlists') }}</h2>
+    <div id="groups-container">
+      {% for group in groups %}
+      {% set strategy_value = group.strategy.value if not (group.strategy is string) else group.strategy %}
+      {% set condition_value = group.condition_type.value if not (group.condition_type is string) else group.condition_type %}
+      <div class="group-row" data-group-id="{{ group.id }}">
+        <input type="hidden" class="group-id" value="{{ group.id }}">
+        <div class="group-row-header">
+          <strong>{{ _('Order') }} {{ loop.index }}</strong>
+          <div class="group-row-actions">
+            <button type="button" class="w3-button w3-small group-move-up" onclick="moveGroupRow(this, -1)" {% if loop.first %}disabled{% endif %}>▲</button>
+            <button type="button" class="w3-button w3-small group-move-down" onclick="moveGroupRow(this, 1)" {% if loop.last %}disabled{% endif %}>▼</button>
+            <button type="button" class="w3-button w3-small w3-red" onclick="removeGroupRow(this)" {% if group.id == 'default' %}disabled{% endif %} aria-label="{{ _('Delete group') }}">✕</button>
+          </div>
+        </div>
+        <div class="group-row-body">
+          <div class="group-field">
+            <label>{{ _('Name') }}</label>
+            <input type="text" class="group-name" value="{{ group.name }}">
+          </div>
+          <div class="group-field">
+            <label>
+              <input type="checkbox" class="group-shuffle" {% if strategy_value == 'random' %}checked{% endif %}>
+              {{ _('Shuffle apps') }}
+            </label>
+          </div>
+          <div class="group-field">
+            {% set display_all = (group.sample_size == 0) %}
+            <label>
+              <input type="checkbox" class="group-display-all" {% if display_all %}checked{% endif %}>
+              {{ _('Display all apps on each iteration') }}
+            </label>
+            <div class="group-sample-wrapper" style="{% if display_all %}display:none;{% endif %}">
+              <label>{{ _('Number of apps to display at a time') }}</label>
+              <input type="number" min="1" class="group-sample" value="{{ group.sample_size if group.sample_size and group.sample_size > 0 else 1 }}">
+            </div>
+          </div>
+          <div class="group-field">
+            {% set always_on = (condition_value == 'always') or (condition_value == 'every_k' and (group.condition_value or 0) <= 1) %}
+            <label>
+              <input type="checkbox" class="group-show-every" {% if always_on %}checked{% endif %}>
+              {{ _('Show this playlist every time') }}
+            </label>
+            <div class="group-condition-wrapper" style="{% if always_on %}display:none;{% endif %}">
+              <label>{{ _('Show this playlist once every N loops') }}</label>
+              <input type="number" min="1" class="group-condition-value" value="{{ group.condition_value or 2 }}">
+            </div>
+          </div>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    <div style="margin-top: 10px;">
+      <button type="button" class="w3-button w3-blue" onclick="addGroupRow()"><i class="fa-solid fa-circle-plus" aria-hidden="true"></i> {{ _('Add Playlist') }}</button>
+    </div>
+    <input type="hidden" name="groups_json" id="groups_json">
   </div>
 
   <div class="device-settings-section">
@@ -603,6 +864,8 @@
       } else if (hiddenInput) {
         hiddenInput.value = '';
       }
+
+      serializeGroups();
 
       // Submit the form
       document.getElementById('device-form').submit();

@@ -104,6 +104,8 @@ def init_db(db: sqlite3.Connection) -> None:
             migrate_location_name_to_locality(db)
         if schema_version < 4:
             migrate_recurrence_pattern(db)
+        if schema_version < 5:
+            migrate_groups(db)
 
         cursor.execute(
             "UPDATE meta SET schema_version = ? WHERE schema_version = ?",
@@ -122,7 +124,7 @@ def get_current_schema_version() -> int:
         int: The current schema version as an integer.
     """
 
-    return 4
+    return 5
 
 
 def migrate_recurrence_pattern(db: sqlite3.Connection) -> None:
@@ -165,6 +167,122 @@ def migrate_recurrence_pattern(db: sqlite3.Connection) -> None:
             logger.error(f"Error decoding JSON for user {username}: {e}")
         except Exception as e:
             logger.error(f"An unexpected error occurred for user {username}: {e}")
+
+
+def migrate_groups(db: sqlite3.Connection) -> None:
+    """Introduce group-based rotation with a default (and optional interstitial) group."""
+    logger.info("Migrating devices to grouped rotation")
+    cursor = db.cursor()
+    cursor.execute("SELECT username, data FROM json_data")
+    rows = cursor.fetchall()
+
+    for username, data_json in rows:
+        try:
+            user_data = json.loads(data_json)
+        except json.JSONDecodeError as e:
+            logger.error(f"Error decoding JSON for user {username}: {e}")
+            continue
+
+        need_save = False
+        devices = user_data.get("devices", {})
+        if not isinstance(devices, dict):
+            continue
+
+        for device_id, device in devices.items():
+            # Skip if already migrated
+            if not isinstance(device, dict) or "groups" in device:
+                continue
+
+            apps = device.get("apps", {})
+            if not isinstance(apps, dict):
+                continue
+
+            # Build default group
+            default_group_id = "default"
+            groups: dict[str, dict[str, object]] = {
+                default_group_id: {
+                    "id": default_group_id,
+                    "name": "Default",
+                    "order": 0,
+                    "condition_type": "always",
+                    "condition_value": None,
+                    "strategy": "sequential",
+                    "sample_size": 1,
+                }
+            }
+
+            interstitial_enabled = device.get("interstitial_enabled", False)
+            interstitial_iname = device.get("interstitial_app")
+            interstitial_group_id = "interstitial"
+            has_interstitial_group = (
+                interstitial_enabled
+                and interstitial_iname
+                and interstitial_iname in apps
+            )
+
+            if has_interstitial_group:
+                groups[interstitial_group_id] = {
+                    "id": interstitial_group_id,
+                    "name": "Interstitial",
+                    "order": 1,
+                    "condition_type": "always",
+                    "condition_value": None,
+                    "strategy": "sequential",
+                    "sample_size": 1,
+                }
+
+            # Assign apps to groups preserving existing order
+            default_order = 0
+            interstitial_order = 0
+            for _, app in sorted(apps.items(), key=lambda x: x[1].get("order", 0)):
+                if (
+                    has_interstitial_group
+                    and interstitial_iname
+                    and app.get("iname") == interstitial_iname
+                ):
+                    app["group_id"] = interstitial_group_id
+                    app["group_order"] = interstitial_order
+                    interstitial_order += 1
+                else:
+                    app["group_id"] = default_group_id
+                    app["group_order"] = default_order
+                    default_order += 1
+
+            # Add group metadata and rotation state; disable legacy interstitial flags
+            device["groups"] = groups
+            device["rotation_state"] = {
+                "loop_counter": 0,
+                "group_index": 0,
+                "group_run_remaining": 0,
+                "group_cursors": {},
+            }
+            device["interstitial_enabled"] = False
+            device["interstitial_app"] = None
+
+            # Recompute legacy order to align with grouped ordering
+            ordered_groups = sorted(groups.values(), key=lambda g: g.get("order", 0))
+            flat_order = 0
+            for group in ordered_groups:
+                group_apps = [
+                    app
+                    for app in apps.values()
+                    if app.get("group_id") == group["id"]
+                ]
+                group_apps.sort(key=lambda a: a.get("group_order", a.get("order", 0)))
+                for app in group_apps:
+                    app["order"] = flat_order
+                    flat_order += 1
+
+            need_save = True
+            logger.debug(f"Migrated device {device_id} for user {username}")
+
+        if need_save:
+            updated_data_json = json.dumps(user_data)
+            db.cursor().execute(
+                "UPDATE json_data SET data = ? WHERE username = ?",
+                (updated_data_json, username),
+            )
+            db.commit()
 
 
 def migrate_app_configs(db: sqlite3.Connection) -> None:

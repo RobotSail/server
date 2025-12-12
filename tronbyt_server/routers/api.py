@@ -92,6 +92,14 @@ def get_device_payload(device: Device) -> dict[str, Any]:
             "enabled": device.interstitial_enabled,
             "app": device.interstitial_app,
         },
+        "groups": [
+            group.model_dump()
+            for group in sorted(
+                device.groups.values(), key=lambda g: g.order
+            )
+        ]
+        if device.groups
+        else [],
         "lastSeen": device.last_seen.isoformat() if device.last_seen else None,
         "info": {
             "firmwareVersion": device.info.firmware_version,
@@ -118,6 +126,8 @@ def get_app_payload(device: Device, app: App) -> dict[str, Any]:
         "displayTimeSec": app.display_time,
         "lastRenderAt": app.last_render,
         "isInactive": app.empty_last_render,
+        "groupId": getattr(app, "group_id", None),
+        "groupOrder": getattr(app, "group_order", app.order),
     }
 
 

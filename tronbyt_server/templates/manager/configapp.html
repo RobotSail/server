@@ -58,6 +58,23 @@
             <td><label>{{ _('Name') }}</label></td>
             <td><input type="text" id="name" name="name" class="form-control" value="{{ app.name }}" readonly></td>
         </tr>
+        <!-- Group -->
+        <tr>
+          <td>
+            <label for="group_id">{{ _('Playlist') }}</label>
+            <small>{{ _('Choose which group this app belongs to') }}</small>
+          </td>
+          <td>
+            <select name="group_id" id="group_id" class="form-control">
+              {% for group in groups %}
+              <option value="{{ group.id }}"
+                {% if (app.group_id and app.group_id == group.id) or (not app.group_id and group.id == default_group_id) %}selected{% endif %}>
+                {{ group.name }}
+              </option>
+              {% endfor %}
+            </select>
+          </td>
+        </tr>
         <!-- Enabled Status -->
         <tr>
           <td>
